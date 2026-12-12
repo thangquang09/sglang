@@ -142,6 +142,7 @@ from sglang.srt.parser.template_detection import detect_inline_system_support
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
+    set_request_reasoning_over_at_start,
 )
 from sglang.srt.utils.json_response import model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
@@ -564,6 +565,32 @@ class OpenAIServingChat(OpenAIServingBase):
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
+
+    def _prompt_closed_reasoning(self, request: ChatCompletionRequest) -> bool:
+        """Whether the prompt already closed the reasoning, so the output
+        starts in the answer and no reasoning end marker may ever appear.
+
+        True when an adapter knows the rendered prompt closed the reasoning
+        (request._prompt_closed_reasoning), or when continuing a final
+        assistant message whose text contains the detector's think-end
+        marker — the same check BaseReasoningFormatDetector.__init__ runs on
+        the continued prefix.
+        """
+        if getattr(request, "_prompt_closed_reasoning", False):
+            return True
+        detector = self._reasoning_detector
+        if (
+            detector is None
+            or not detector.think_end_token
+            or not request.continue_final_message
+            or not request.messages
+            or request.messages[-1].role != "assistant"
+        ):
+            return False
+        previous = request.messages[-1].content
+        if not isinstance(previous, str):
+            return False
+        return detector.think_end_token in previous
 
     def _append_assistant_prefix_to_prompt_ids(
         self, prompt_ids: list[int], assistant_prefix: str
@@ -1293,6 +1320,9 @@ class OpenAIServingChat(OpenAIServingBase):
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
+        set_request_reasoning_over_at_start(
+            sampling_params, processed_messages.reasoning_over_at_start
+        )
 
         # Handle single vs multiple requests
         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
@@ -1928,6 +1958,8 @@ class OpenAIServingChat(OpenAIServingBase):
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
         result.require_reasoning = thinking_mode
+        if thinking_mode:
+            result.reasoning_over_at_start = self._prompt_closed_reasoning(request)
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
                 request, result, template_tool_parser
